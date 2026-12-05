@@ -484,6 +484,18 @@ func sendFailure(resp *gmproto.SendMessageResponse) error {
 	return errors.New("Google Messages on your phone rejected the message: check you can send from it, or link RCS chats again")
 }
 
+// isUncertainSendError says whether a send failed in a way that may still have reached
+// Google (as the bridge's own check): no answer from the phone or the server, or a 5xx.
+func isUncertainSendError(err error) bool {
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Resp.StatusCode >= 500
+	}
+	return errors.Is(err, libgm.ErrPhoneNotResponding) ||
+		errors.Is(err, libgm.ErrConnectionClosed) ||
+		errors.Is(err, libgm.ErrNoServerResponse)
+}
+
 // send hands a message to the phone, retrying when the phone reports a temporary
 // failure, as the bridge does.
 func (c *Client) send(ctx context.Context, req *gmproto.SendMessageRequest) (string, error) {
@@ -494,10 +506,10 @@ func (c *Client) send(ctx context.Context, req *gmproto.SendMessageRequest) (str
 		time.Sleep(sendRetryBackoff[attempt])
 		resp, err = c.cli.SendMessage(ctx, req)
 	}
-	if errors.Is(err, libgm.ErrPhoneNotResponding) {
-		// The server accepted it, so the phone may still send it when it's back
-		// online: it stays "sending" until the phone reports the real message.
-		c.log.Warn().Msg("Phone didn't respond to message send, it may still go out")
+	if isUncertainSendError(err) {
+		// The server may have accepted it, so the phone may still send it when it's
+		// back online: it stays "sending" until the phone reports the real message.
+		c.log.Warn().Err(err).Msg("No answer to message send, it may still go out")
 		return req.TmpID, nil
 	} else if err != nil {
 		return "", err
@@ -602,7 +614,7 @@ func (c *Client) SetTyping(convID string) error {
 	if err != nil {
 		return err
 	}
-	return c.cli.SetTyping(ctx, convID, c.simPayload(conv))
+	return c.cli.SetTyping(ctx, convID, true, c.simPayload(conv))
 }
 
 // MarkRead sends a read receipt up to the given message.
