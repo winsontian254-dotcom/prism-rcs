@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -57,6 +59,8 @@ func (gc *GMClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*
 	conv, err := gc.Client.GetConversation(ctx, conversationID)
 	if err != nil {
 		return nil, err
+	} else if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
 	}
 	gc.chatInfoCache.Set(conversationID, conv)
 	switch conv.GetStatus() {
@@ -127,6 +131,13 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 			Redact:        ptr.Ptr(0),
 		},
 	}
+	if conv.IsGroupChat && conv.Type == gmproto.ConversationType_RCS {
+		self := members.MemberMap[""]
+		self.PowerLevel = ptr.Ptr(75)
+		members.MemberMap[""] = self
+		members.PowerLevels.Invite = ptr.Ptr(50)
+		members.PowerLevels.Kick = ptr.Ptr(50)
+	}
 	hasSelf := false
 	nonSelfNumbers := make(exmaps.Set[string])
 	for _, pcp := range conv.Participants {
@@ -136,10 +147,10 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 				log.Debug().Any("participant", pcp).Msg("Added conversation participant to self participant IDs")
 				userLoginChanged = true
 			}
-		} else if pcp.ID.Number == "" {
-			log.Warn().Any("participant", pcp).Msg("No number found in non-self participant entry")
 		} else if !pcp.IsVisible {
 			log.Debug().Any("participant", pcp).Msg("Ignoring fake participant")
+		} else if pcp.ID.Number == "" {
+			log.Warn().Any("participant", pcp).Msg("No number found in non-self participant entry")
 		} else {
 			userID := gc.MakeUserID(pcp.ID.ParticipantID)
 			ghost, err := gc.Main.br.GetGhostByID(ctx, userID)
@@ -224,12 +235,15 @@ func (gc *GMClient) makeGroupAvatarFromURL(url string) *bridgev2.Avatar {
 }
 
 const MinAvatarUpdateInterval = 24 * time.Hour
+const avatarFetchTimeoutCooldown = 10 * time.Minute
 
 func (gc *GMClient) updateGhostAvatar(ctx context.Context, ghost *bridgev2.Ghost) (bool, error) {
 	meta := ghost.Metadata.(*GhostMetadata)
-	if time.Since(meta.AvatarUpdateTS.Time) < MinAvatarUpdateInterval {
+	if time.Since(meta.AvatarUpdateTS.Time) < MinAvatarUpdateInterval || !gc.PhoneResponding {
 		return false, nil
 	} else if meta.ContactID == "" && !phoneNumberMightHaveAvatar(meta.Phone) {
+		return false, nil
+	} else if time.Since(time.Unix(0, gc.avatarFetchTimedOutAt.Load())) < avatarFetchTimeoutCooldown {
 		return false, nil
 	}
 	participantID, err := gc.ParseUserID(ghost.ID)
@@ -237,6 +251,9 @@ func (gc *GMClient) updateGhostAvatar(ctx context.Context, ghost *bridgev2.Ghost
 		return false, err
 	}
 	resp, err := gc.Client.GetParticipantThumbnail(ctx, participantID)
+	if errors.Is(err, libgm.ErrPhoneNotResponding) {
+		gc.avatarFetchTimedOutAt.Store(time.Now().UnixNano())
+	}
 	if err != nil {
 		return false, fmt.Errorf("failed to get participant thumbnail: %w", err)
 	}

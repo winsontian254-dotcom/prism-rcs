@@ -264,6 +264,9 @@ func (c *Client) buildStartUploadPayload() (string, error) {
 }
 
 func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+	if c == nil {
+		return nil, ErrClientIsNil
+	}
 	cryptor, err := crypto.NewAESGCMHelper(key)
 	if err != nil {
 		return nil, err
@@ -294,10 +297,21 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		_ = res.Body.Close()
+		return nil, events.HTTPError{Action: "downloading media", Resp: res}
+	}
 	return cryptor.DecryptStream(res.Body), nil
 }
 
 func (c *Client) DownloadAvatar(ctx context.Context, url string) ([]byte, error) {
+	if c == nil {
+		return nil, ErrClientIsNil
+	}
+	return c.downloadPublicFile(ctx, url, "downloading avatar")
+}
+
+func (c *Client) downloadPublicFile(ctx context.Context, url, action string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -311,7 +325,7 @@ func (c *Client) DownloadAvatar(ctx context.Context, url string) ([]byte, error)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, events.HTTPError{Action: "downloading avatar", Resp: resp}
+		return nil, events.HTTPError{Action: action, Resp: resp}
 	}
 	return io.ReadAll(http.MaxBytesReader(nil, resp.Body, 5*1024*1024))
 }
